@@ -42,12 +42,15 @@ import (
 )
 
 type correlationEntryImpl struct {
-	userContext interface{}
-	handler     solace.ReplyMessageHandler
-	timeout     time.Duration
-	received    bool
-	result      chan core.Repliable
-	sentChan    chan error
+	userContext    interface{}
+	handler        solace.ReplyMessageHandler
+	timeout        time.Duration
+	received       bool
+	result         chan core.Repliable
+	sentChan       chan error
+	sentSignaled   bool
+	sentChanClosed bool
+	resultClosed   bool
 }
 
 type CorrelationEntry = *correlationEntryImpl
@@ -276,16 +279,10 @@ func (publisher *requestReplyMessagePublisherImpl) Terminate(gracePeriod time.Du
 	}
 	// unblock all correlation for drain
 
-	for _, entry := range publisher.requestCorrelationMap {
-		// close sent channel signal
-		select {
-		case <-entry.sentChan:
-			// already closed
-		default:
-			close(entry.sentChan)
-		}
-		// close result channel
-		close(entry.result)
+	for correlationID, entry := range publisher.requestCorrelationMap {
+		entry.closeSentChan()
+		entry.closeResult()
+		delete(publisher.requestCorrelationMap, correlationID)
 	}
 	publisher.rxLock.Unlock()
 
@@ -585,7 +582,9 @@ func (publisher *requestReplyMessagePublisherImpl) publish(msg *message.Outbound
 		// publish directly with CCSMP
 		errorInfo := publisher.internalPublisher.Publish(message.GetOutboundMessagePointer(msg))
 		if errorInfo != nil {
-			publisher.signalRequestCorrelationSent(correlationID, core.ToNativeError(errorInfo, "encountered error while publishing message: "))
+			// The publish error is returned synchronously to the caller and the deferred
+			// closeReplyCorrelation cleans up the correlation entry; no outcome handler
+			// is handed out, so there is nothing to signal.
 			if errorInfo.ReturnCode == ccsmp.SolClientReturnCodeWouldBlock {
 				return nil, solace.NewError(&solace.PublisherOverflowError{}, constants.WouldBlock, nil)
 			}
@@ -668,8 +667,8 @@ func (publisher *requestReplyMessagePublisherImpl) sendTask(msg *message.Outboun
 					if err != nil {
 						// if we encountered an error while waiting for writable, the publisher will shut down
 						// and this task will not complete. The message queue will be drained by the caller of
-						// terminate, so we should not deal with the message.
-						publisher.signalRequestCorrelationSent(correlationID, err)
+						// terminate, which owns signalling the correlation entry, so we should not deal
+						// with the message or signal here.
 						return
 					}
 					continue
@@ -728,6 +727,28 @@ func (entry CorrelationEntry) construct(userContext interface{}, timeout time.Du
 	entry.received = false
 	entry.result = make(chan core.Repliable, 1)
 	entry.sentChan = make(chan error, 1)
+	entry.sentSignaled = false
+	entry.sentChanClosed = false
+	entry.resultClosed = false
+}
+
+// closeSentChan closes the sent channel at most once. Callers must hold publisher.rxLock.
+func (entry CorrelationEntry) closeSentChan() {
+	if entry.sentChanClosed {
+		return
+	}
+	entry.sentChanClosed = true
+	entry.sentSignaled = true
+	close(entry.sentChan)
+}
+
+// closeResult closes the result channel at most once. Callers must hold publisher.rxLock.
+func (entry CorrelationEntry) closeResult() {
+	if entry.resultClosed {
+		return
+	}
+	entry.resultClosed = true
+	close(entry.result)
 }
 
 func (publisher *requestReplyMessagePublisherImpl) closeReplyCorrelation(correlationID string) {
@@ -741,19 +762,9 @@ func (publisher *requestReplyMessagePublisherImpl) closeReplyCorrelation(correla
 	delete(publisher.requestCorrelationMap, correlationID)
 	// handle signal for emptied CorrelationMap under lock
 
-	// close channels
-	select {
-	case <-entry.result:
-		// already closed
-	default:
-		close(entry.result)
-	}
-	select {
-	case <-entry.sentChan:
-		// already closed
-	default:
-		close(entry.sentChan)
-	}
+	// close channels without consuming any buffered signal
+	entry.closeResult()
+	entry.closeSentChan()
 
 	// measure correlation table and signal 0 if needed
 	select {
@@ -776,9 +787,11 @@ func (publisher *requestReplyMessagePublisherImpl) signalRequestCorrelationSent(
 	publisher.rxLock.Lock()
 	defer publisher.rxLock.Unlock()
 	entry, ok := publisher.requestCorrelationMap[correlationID]
-	if !ok {
+	if !ok || entry.sentSignaled {
 		return
 	}
+	entry.sentSignaled = true
+	// sentChan has capacity 1 and this is the only sender, so this cannot block.
 	entry.sentChan <- sentErr
 }
 
@@ -899,7 +912,7 @@ func (publisher *requestReplyMessagePublisherImpl) handleReplyMessage(msgP core.
 		publisher.logger.Debug(fmt.Sprintf("Received reply message[0x%x] with correlationID[%s] without correlation entry for publisher", msgP, correlationID))
 		return false
 	}
-	if corEntry.received {
+	if corEntry.received || corEntry.resultClosed {
 		// return false to return the message
 		publisher.logger.Debug(fmt.Sprintf("Received reply message[0x%x] with correlationID[%s] that already has response", msgP, correlationID))
 		return false

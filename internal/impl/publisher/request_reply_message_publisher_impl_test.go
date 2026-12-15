@@ -19,6 +19,7 @@ package publisher
 import (
 	"encoding/json"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -1801,6 +1802,200 @@ func TestRequestReplySendTaskFailureDisposesMessage(t *testing.T) {
 	publisher.sendTask(msg, topic, "TEST1")(make(chan struct{}))
 	if !msg.IsDisposed() {
 		t.Error("expected message to be disposed when request send task fails")
+	}
+}
+
+func TestRequestReplySignalCorrelationSentOnce(t *testing.T) {
+	publisher := &requestReplyMessagePublisherImpl{}
+	publisher.construct(&mockInternalPublisher{}, backpressureConfigurationWait, 1)
+
+	entry := &correlationEntryImpl{}
+	entry.construct(nil, time.Second, nil)
+	publisher.requestCorrelationMap["TEST1"] = entry
+
+	publisher.signalRequestCorrelationSent("TEST1", nil)
+
+	// A duplicate signal must be a no-op instead of blocking on the full sentChan.
+	signalDone := make(chan struct{})
+	go func() {
+		publisher.signalRequestCorrelationSent("TEST1", fmt.Errorf("duplicate signal"))
+		close(signalDone)
+	}()
+	select {
+	case <-signalDone:
+	case <-time.After(time.Second):
+		t.Fatal("duplicate signalRequestCorrelationSent blocked")
+	}
+
+	select {
+	case err := <-entry.sentChan:
+		if err != nil {
+			t.Fatalf("expected first signal to be nil, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected one correlation signal")
+	}
+	select {
+	case err := <-entry.sentChan:
+		t.Fatalf("expected no duplicate correlation signal, got %v", err)
+	default:
+	}
+}
+
+func TestRequestReplySignalCorrelationSentConcurrent(t *testing.T) {
+	publisher := &requestReplyMessagePublisherImpl{}
+	publisher.construct(&mockInternalPublisher{}, backpressureConfigurationWait, 1)
+
+	entry := &correlationEntryImpl{}
+	entry.construct(nil, time.Second, nil)
+	publisher.requestCorrelationMap["TEST1"] = entry
+
+	const goroutines = 16
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	for i := 0; i < goroutines; i++ {
+		go func(i int) {
+			defer wg.Done()
+			publisher.signalRequestCorrelationSent("TEST1", fmt.Errorf("signal %d", i))
+		}(i)
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("concurrent signalRequestCorrelationSent blocked")
+	}
+
+	select {
+	case <-entry.sentChan:
+	case <-time.After(time.Second):
+		t.Fatal("expected one correlation signal")
+	}
+	select {
+	case err := <-entry.sentChan:
+		t.Fatalf("expected only one correlation signal, got additional %v", err)
+	default:
+	}
+}
+
+func TestRequestReplyCloseCorrelationPreservesBufferedSignal(t *testing.T) {
+	publisher := &requestReplyMessagePublisherImpl{}
+	publisher.construct(&mockInternalPublisher{}, backpressureConfigurationWait, 1)
+
+	entry := &correlationEntryImpl{}
+	entry.construct(nil, time.Second, nil)
+	publisher.requestCorrelationMap["TEST1"] = entry
+	publisher.signalRequestCorrelationSent("TEST1", nil)
+
+	publisher.closeReplyCorrelation("TEST1")
+
+	sentErr, ok := <-entry.sentChan
+	if !ok {
+		t.Fatal("expected buffered signal to remain readable after close")
+	}
+	if sentErr != nil {
+		t.Fatalf("expected buffered nil signal, got %v", sentErr)
+	}
+	if _, ok := <-entry.sentChan; ok {
+		t.Fatal("expected sentChan to be closed after buffered value is consumed")
+	}
+	if _, ok := <-entry.result; ok {
+		t.Fatal("expected result channel to be closed")
+	}
+	publisher.rxLock.Lock()
+	_, present := publisher.requestCorrelationMap["TEST1"]
+	publisher.rxLock.Unlock()
+	if present {
+		t.Fatal("expected correlation entry to be removed")
+	}
+}
+
+func TestRequestReplyAwaitWritableFailureLeavesSignalToDrainQueue(t *testing.T) {
+	internalPublisher := &mockInternalPublisher{}
+	internalPublisher.publish = func(message ccsmp.SolClientMessagePt) core.ErrorInfo {
+		return ccsmp.NewInternalSolClientErrorInfoWrapper(ccsmp.SolClientReturnCodeWouldBlock,
+			ccsmp.SolClientSubCode(1),
+			ccsmp.SolClientResponseCode(0),
+			"would block")
+	}
+	internalPublisher.awaitWritable = func(chan struct{}) error {
+		return fmt.Errorf("wait for can send interrupted")
+	}
+
+	publisher := &requestReplyMessagePublisherImpl{}
+	publisher.construct(internalPublisher, backpressureConfigurationWait, 1)
+	publisher.eventExecutor = &mockEventExecutor{}
+
+	entry := &correlationEntryImpl{}
+	entry.construct(nil, time.Second, nil)
+	publisher.requestCorrelationMap["TEST1"] = entry
+
+	topic := resource.TopicOf("hello/world")
+	msg, err := message.NewOutboundMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	publisher.buffer <- &publishable{message: msg, destination: topic}
+
+	publisher.sendTask(msg, topic, "TEST1")(make(chan struct{}))
+
+	if msg.IsDisposed() {
+		t.Error("expected sendTask to leave message ownership to drainQueue")
+	}
+	if len(publisher.buffer) != 1 {
+		t.Fatalf("expected message to remain in buffer, buffer length was %d", len(publisher.buffer))
+	}
+	select {
+	case err := <-entry.sentChan:
+		t.Fatalf("sendTask must not signal the correlation entry on AwaitWritable failure, got %v", err)
+	default:
+	}
+
+	drainErr := fmt.Errorf("publisher terminated")
+	done := make(chan uint64, 1)
+	go func() {
+		done <- publisher.drainQueue(time.Now(), drainErr)
+	}()
+	var undeliveredCount uint64
+	select {
+	case undeliveredCount = <-done:
+	case <-time.After(time.Second):
+		t.Fatal("drainQueue blocked while signalling the correlation entry")
+	}
+	if undeliveredCount != 1 {
+		t.Fatalf("expected drainQueue to report 1 undelivered message, got %d", undeliveredCount)
+	}
+	if !msg.IsDisposed() {
+		t.Error("expected drainQueue to dispose the undelivered message")
+	}
+	select {
+	case sentErr := <-entry.sentChan:
+		if sentErr == nil || sentErr.Error() != drainErr.Error() {
+			t.Fatalf("expected drainQueue error %q, got %v", drainErr, sentErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected drainQueue to signal the correlation entry")
+	}
+
+	// Signalling again through the old path must not block or enqueue a second value.
+	signalDone := make(chan struct{})
+	go func() {
+		publisher.signalRequestCorrelationSent("TEST1", fmt.Errorf("duplicate signal"))
+		close(signalDone)
+	}()
+	select {
+	case <-signalDone:
+	case <-time.After(time.Second):
+		t.Fatal("duplicate signal after drainQueue blocked")
+	}
+	select {
+	case err := <-entry.sentChan:
+		t.Fatalf("expected no duplicate correlation signal, got %v", err)
+	default:
 	}
 }
 
