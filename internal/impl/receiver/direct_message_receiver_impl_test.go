@@ -781,6 +781,7 @@ func TestDirectReceiverBackpressureStrategyDropOldest(t *testing.T) {
 		},
 	}
 	metricsIncremented := false
+	discardedCount := 0
 	internalReceiver.incrementMetric = func(metric core.NextGenMetric, amount uint64) {
 		if metric != core.MetricReceivedMessagesBackpressureDiscarded {
 			t.Errorf("expected metric to be %d, got %d", core.MetricReceivedMessagesBackpressureDiscarded, metric)
@@ -788,6 +789,7 @@ func TestDirectReceiverBackpressureStrategyDropOldest(t *testing.T) {
 		if amount != 1 {
 			t.Errorf("expected to see 1 messages dropped, got %d", amount)
 		}
+		discardedCount++
 		metricsIncremented = true
 	}
 	bufferSize := 2
@@ -801,10 +803,12 @@ func TestDirectReceiverBackpressureStrategyDropOldest(t *testing.T) {
 	}
 	receiver.buffer = make(chan *directInboundMessage, bufferSize)
 	for i := 0; i <= bufferSize; i++ {
-		receiver.messageCallback(messages[i])
+		if !receiver.messageCallback(messages[i]) {
+			t.Errorf("expected drop-oldest message callback to retain the new message at index %d", i)
+		}
 	}
 	close(receiver.buffer)
-	if len(receiver.buffer) != 2 {
+	if len(receiver.buffer) != bufferSize {
 		t.Error("messages never reached buffer")
 	}
 	index := 1
@@ -813,9 +817,13 @@ func TestDirectReceiverBackpressureStrategyDropOldest(t *testing.T) {
 			t.Errorf("expected message pointers to be equal: %v != %v", msg, messages[index])
 		}
 		index++
+		ccsmp.SolClientMessageFree(&msg.pointer)
 	}
 	if !metricsIncremented {
 		t.Error("metrics not incremented when message was dropped")
+	}
+	if discardedCount != 1 {
+		t.Errorf("expected discard metric to be incremented once, got %d", discardedCount)
 	}
 }
 

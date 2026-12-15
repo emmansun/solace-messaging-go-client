@@ -823,8 +823,9 @@ func (receiver *directMessageReceiverImpl) messageCallback(msg core.Receivable) 
 		case strategyDropOldest:
 
 			select {
-			case <-receiver.buffer:
+			case dropped := <-receiver.buffer:
 				// We successfully removed a message from the buffer to drop
+				ccsmp.SolClientMessageFree(&dropped.pointer)
 			default:
 				// there may be a race if the buffer size is very small and the queue has been drained since the push
 				// in this case, we do not need to discard any messages and we can instead queue the message normally.
