@@ -17,7 +17,10 @@
 package receiver
 
 import (
+	"bytes"
 	"fmt"
+	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -808,6 +811,51 @@ func TestPersistentReceiverTerminateWithNegativeGracePeriodWaitsForConsumer(t *t
 	}
 	if got := len(delivered); got != totalMessages {
 		t.Errorf("expected all %d messages delivered before termination, got %d", totalMessages, got)
+	}
+}
+
+func TestPersistentReceiverTerminateLogsFlowStopError(t *testing.T) {
+	var logOutput bytes.Buffer
+	logging.Default.SetOutput(&logOutput)
+	logging.Default.SetLevel(logging.Error)
+	defer func() {
+		logging.Default.SetLevel(logging.Warning)
+		logging.Default.SetOutput(os.Stderr)
+	}()
+
+	internalFlow := &mockPersistentReceiver{}
+	stopErr := ccsmp.NewInternalSolClientErrorInfoWrapper(ccsmp.SolClientReturnCodeFail, ccsmp.SolClientSubCode(1), ccsmp.SolClientResponseCode(0), "Simulated stop failure")
+	stopCalled := false
+	internalFlow.stop = func() *ccsmp.SolClientErrorInfoWrapper {
+		stopCalled = true
+		return stopErr
+	}
+	internalReceiver := &mockInternalReceiver{}
+	internalReceiver.newPersistentReceiver = func(props []string, callback core.RxCallback, eventCallback core.PersistentEventCallback) (core.PersistentReceiver, core.ErrorInfo) {
+		return internalFlow, nil
+	}
+	receiver := &persistentMessageReceiverImpl{}
+	receiver.construct(
+		&persistentMessageReceiverProps{
+			flowProperties:       []string{},
+			internalReceiver:     internalReceiver,
+			startupSubscriptions: []resource.Subscription{},
+			bufferHighwater:      50,
+			bufferLowwater:       40,
+			endpoint:             resource.QueueDurableExclusive("hello"),
+		},
+	)
+	if err := receiver.Start(); err != nil {
+		t.Fatalf("failed to start receiver: %s", err)
+	}
+	if err := receiver.Terminate(100 * time.Millisecond); err != nil {
+		t.Errorf("expected termination error to be nil, got %s", err)
+	}
+	if !stopCalled {
+		t.Error("expected internal flow Stop to be called during termination")
+	}
+	if !strings.Contains(logOutput.String(), "Encountered error while stopping flow") {
+		t.Errorf("expected flow stop error to be logged, got %q", logOutput.String())
 	}
 }
 

@@ -406,7 +406,7 @@ func (receiver *persistentMessageReceiverImpl) Terminate(gracePeriod time.Durati
 	// discarded, so that case should be handled.
 	atomic.StoreInt32(&receiver.internalFlowStopped, 2)
 	// Stop receiving new messages
-	if errInfoWrapper := receiver.internalFlow.Stop(); err != nil {
+	if errInfoWrapper := receiver.internalFlow.Stop(); errInfoWrapper != nil {
 		receiver.logger.Error("Encountered error while stopping flow: " + errInfoWrapper.String())
 	}
 	// Remove the termination event handler
