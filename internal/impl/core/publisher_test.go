@@ -72,7 +72,9 @@ func TestSolClientPublisherAwaitWritableWithChannelInterrupt(t *testing.T) {
 
 func TestSolClientPublisherOnReplyMessageMissingEntryReleasesReadLock(t *testing.T) {
 	publisher := newCcsmpPublisher(nil, nil, nil)
-	dispatchPtr := uintptr(0x1234)
+	// Use the address of a live heap object as the dispatch key so unsafe pointer
+	// conversions remain valid under go vet and the race detector's checkptr.
+	dispatchPtr := uintptr(unsafe.Pointer(publisher))
 	publisher.rxLock.Lock()
 	publisher.publisherRxReplyMap[dispatchPtr] = &ccsmpReplyCorrelation{
 		handler: func(message Repliable, correlationId string) bool {
@@ -86,7 +88,7 @@ func TestSolClientPublisherOnReplyMessageMissingEntryReleasesReadLock(t *testing
 	delete(publisher.publisherRxReplyMap, dispatchPtr)
 	publisher.rxLock.Unlock()
 
-	if publisher.onReplyMessage(nil, unsafe.Pointer(dispatchPtr), "corr") {
+	if publisher.onReplyMessage(nil, unsafe.Pointer(publisher), "corr") {
 		t.Error("expected late reply callback for a removed entry to return false")
 	}
 
@@ -106,7 +108,7 @@ func TestSolClientPublisherOnReplyMessageMissingEntryReleasesReadLock(t *testing
 
 func TestSolClientPublisherOnReplyMessageReleasesReadLockBeforeHandler(t *testing.T) {
 	publisher := newCcsmpPublisher(nil, nil, nil)
-	dispatchPtr := uintptr(0x5678)
+	dispatchPtr := uintptr(unsafe.Pointer(publisher))
 	handlerRan := make(chan struct{})
 	publisher.rxLock.Lock()
 	publisher.publisherRxReplyMap[dispatchPtr] = &ccsmpReplyCorrelation{
@@ -123,7 +125,7 @@ func TestSolClientPublisherOnReplyMessageReleasesReadLockBeforeHandler(t *testin
 
 	result := make(chan bool, 1)
 	go func() {
-		result <- publisher.onReplyMessage(nil, unsafe.Pointer(dispatchPtr), "corr")
+		result <- publisher.onReplyMessage(nil, unsafe.Pointer(publisher), "corr")
 	}()
 	select {
 	case ok := <-result:
@@ -142,6 +144,7 @@ func TestSolClientPublisherOnReplyMessageReleasesReadLockBeforeHandler(t *testin
 
 func TestSolClientPublisherOnReplyMessageConcurrentRemoval(t *testing.T) {
 	publisher := newCcsmpPublisher(nil, nil, nil)
+	dispatchPtr := uintptr(unsafe.Pointer(publisher))
 	const goroutines = 8
 	const iterations = 1000
 	var wg sync.WaitGroup
@@ -150,7 +153,7 @@ func TestSolClientPublisherOnReplyMessageConcurrentRemoval(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < iterations; j++ {
-				if publisher.onReplyMessage(nil, unsafe.Pointer(uintptr(0)), "late") {
+				if publisher.onReplyMessage(nil, unsafe.Pointer(publisher), "late") {
 					t.Error("expected late reply callback for a removed entry to return false")
 					return
 				}
@@ -162,7 +165,7 @@ func TestSolClientPublisherOnReplyMessageConcurrentRemoval(t *testing.T) {
 		defer wg.Done()
 		for j := 0; j < iterations; j++ {
 			publisher.rxLock.Lock()
-			delete(publisher.publisherRxReplyMap, 0)
+			delete(publisher.publisherRxReplyMap, dispatchPtr)
 			publisher.rxLock.Unlock()
 		}
 	}()
