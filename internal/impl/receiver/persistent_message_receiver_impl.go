@@ -1188,7 +1188,7 @@ func (receiver *persistentMessageReceiverImpl) run() {
 				// since we never discard any messages.
 				msg := message.NewInboundMessage(msgP, false)
 				msgID, present := message.GetMessageID(msg)
-				if !present && receiver.logger.IsDebugEnabled() {
+				if !present && !receiver.doAutoAck && receiver.logger.IsDebugEnabled() {
 					receiver.logger.Debug(fmt.Sprintf("Could not retrieve message ID from message %s", msg))
 				}
 				callbackPanic := false
@@ -1206,6 +1206,8 @@ func (receiver *persistentMessageReceiverImpl) run() {
 				if receiver.doAutoAck {
 					if callbackPanic {
 						receiver.logger.Info("ReceiveAsync callback paniced, will not auto acknowledge")
+					} else if !present {
+						receiver.logger.Error(fmt.Sprintf("Could not auto acknowledge message because message ID could not be retrieved from message %s", msg))
 					} else {
 						errInfo := receiver.internalFlow.Ack(msgID)
 						if errInfo != nil {

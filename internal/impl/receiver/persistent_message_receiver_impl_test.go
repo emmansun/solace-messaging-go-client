@@ -859,6 +859,68 @@ func TestPersistentReceiverTerminateLogsFlowStopError(t *testing.T) {
 	}
 }
 
+func TestPersistentReceiverAutoAckSkipsAckWhenMessageIDMissing(t *testing.T) {
+	var logOutput bytes.Buffer
+	logging.Default.SetOutput(&logOutput)
+	logging.Default.SetLevel(logging.Error)
+	defer func() {
+		logging.Default.SetLevel(logging.Warning)
+		logging.Default.SetOutput(os.Stderr)
+	}()
+
+	ackCalled := false
+	internalFlow := &mockPersistentReceiver{}
+	internalFlow.ack = func(msgID core.MessageID) *ccsmp.SolClientErrorInfoWrapper {
+		ackCalled = true
+		return nil
+	}
+	internalReceiver := &mockInternalReceiver{}
+	internalReceiver.newPersistentReceiver = func(props []string, callback core.RxCallback, eventCallback core.PersistentEventCallback) (core.PersistentReceiver, core.ErrorInfo) {
+		return internalFlow, nil
+	}
+	receiver := &persistentMessageReceiverImpl{}
+	receiver.construct(
+		&persistentMessageReceiverProps{
+			flowProperties:       []string{},
+			internalReceiver:     internalReceiver,
+			startupSubscriptions: []resource.Subscription{},
+			bufferHighwater:      50,
+			bufferLowwater:       40,
+			endpoint:             resource.QueueDurableExclusive("hello"),
+			doAutoAck:            true,
+		},
+	)
+	delivered := make(chan struct{}, 1)
+	if err := receiver.ReceiveAsync(func(inboundMessage message.InboundMessage) {
+		delivered <- struct{}{}
+	}); err != nil {
+		t.Fatalf("failed to register receive callback: %s", err)
+	}
+	if err := receiver.Start(); err != nil {
+		t.Fatalf("failed to start receiver: %s", err)
+	}
+	msgP, err := ccsmp.SolClientMessageAlloc()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ccsmp.SolClientMessageFree(&msgP)
+	receiver.messageCallback(msgP)
+	select {
+	case <-delivered:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for receiver callback")
+	}
+	if err := receiver.Terminate(100 * time.Millisecond); err != nil {
+		t.Errorf("expected termination error to be nil, got %s", err)
+	}
+	if ackCalled {
+		t.Error("expected Ack not to be called when message ID is missing")
+	}
+	if !strings.Contains(logOutput.String(), "message ID could not be retrieved") {
+		t.Errorf("expected missing message ID error to be logged, got %q", logOutput.String())
+	}
+}
+
 func TestPersistentReceiverPauseMessageReception(t *testing.T) {
 	internalReceiver := &mockInternalReceiver{}
 	persistentReceiver := &mockPersistentReceiver{}
