@@ -104,6 +104,42 @@ func TestSolClientPublisherOnReplyMessageMissingEntryReleasesReadLock(t *testing
 	}
 }
 
+func TestSolClientPublisherOnReplyMessageReleasesReadLockBeforeHandler(t *testing.T) {
+	publisher := newCcsmpPublisher(nil, nil, nil)
+	dispatchPtr := uintptr(0x5678)
+	handlerRan := make(chan struct{})
+	publisher.rxLock.Lock()
+	publisher.publisherRxReplyMap[dispatchPtr] = &ccsmpReplyCorrelation{
+		handler: func(message Repliable, correlationId string) bool {
+			// The handler must run without the read lock held, otherwise taking the
+			// write lock here would deadlock and block handler removal/termination.
+			publisher.rxLock.Lock()
+			publisher.rxLock.Unlock()
+			close(handlerRan)
+			return true
+		},
+	}
+	publisher.rxLock.Unlock()
+
+	result := make(chan bool, 1)
+	go func() {
+		result <- publisher.onReplyMessage(nil, unsafe.Pointer(dispatchPtr), "corr")
+	}()
+	select {
+	case ok := <-result:
+		if !ok {
+			t.Error("expected reply handler to return true")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("onReplyMessage held the read lock while invoking the handler")
+	}
+	select {
+	case <-handlerRan:
+	case <-time.After(time.Second):
+		t.Fatal("expected reply handler to run")
+	}
+}
+
 func TestSolClientPublisherOnReplyMessageConcurrentRemoval(t *testing.T) {
 	publisher := newCcsmpPublisher(nil, nil, nil)
 	const goroutines = 8

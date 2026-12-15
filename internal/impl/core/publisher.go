@@ -237,16 +237,19 @@ func (publisher *ccsmpBackedPublisher) RemoveRequestorReplyHandler(replyToTopic 
 
 func (publisher *ccsmpBackedPublisher) onReplyMessage(msgP Repliable, userP unsafe.Pointer, correlationID string) bool {
 	publisher.rxLock.RLock()
-	defer publisher.rxLock.RUnlock()
-
 	entry, ok := publisher.publisherRxReplyMap[uintptr(userP)]
+	var callback RequestorReplyHandler
+	if ok {
+		callback = entry.handler
+	}
+	publisher.rxLock.RUnlock()
+
 	if !ok {
 		if logging.Default.IsDebugEnabled() {
 			logging.Default.Debug(fmt.Sprintf("reply callback called but no reply function is registered for user pointer %v", userP))
 		}
 		return false
 	}
-	callback := entry.handler
 	return callback(msgP, correlationID)
 }
 
