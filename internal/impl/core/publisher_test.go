@@ -97,6 +97,7 @@ func TestSolClientPublisherOnReplyMessageMissingEntryReleasesReadLock(t *testing
 	acquired := make(chan struct{})
 	go func() {
 		publisher.rxLock.Lock()
+		delete(publisher.publisherRxReplyMap, dispatchPtr)
 		publisher.rxLock.Unlock()
 		close(acquired)
 	}()
@@ -117,6 +118,7 @@ func TestSolClientPublisherOnReplyMessageReleasesReadLockBeforeHandler(t *testin
 			// The handler must run without the read lock held, otherwise taking the
 			// write lock here would deadlock and block handler removal/termination.
 			publisher.rxLock.Lock()
+			delete(publisher.publisherRxReplyMap, dispatchPtr)
 			publisher.rxLock.Unlock()
 			close(handlerRan)
 			return true
