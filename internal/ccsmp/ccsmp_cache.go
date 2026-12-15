@@ -161,6 +161,7 @@ func (cacheSession *SolClientCacheSession) SendCacheRequest(
 	cacheToEventCallbackMap.Store(cacheSession.pointer, eventCallback)
 
 	topicP := C.CString(topic)
+	defer C.free(unsafe.Pointer(topicP))
 	errorInfo := handleCcsmpError(func() SolClientReturnCode {
 		return C.CacheSessionSendCacheRequest(
 			C.uintptr_t(dispatchID),
