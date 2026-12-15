@@ -54,8 +54,8 @@ func NewTransport(host string, properties []string) (Transport, error) {
 func newCcsmpTransport(host string, properties []string) (*ccsmpTransport, error) {
 	ccsmpTransport := &ccsmpTransport{}
 	// We want to be able to clean up if we have an unstarted service.
-	// This finalizer will be removed on a call to Connect, and the context+session will
-	// be destroyed on a call to Disconnect
+	// These finalizers are removed on a successful call to Connect, and the context+session
+	// will be destroyed on a call to Disconnect or by the GC if Connect never succeeds.
 	context, err := ccsmp.SolClientContextCreate()
 	if err != nil {
 		return nil, ToNativeError(err)
@@ -110,12 +110,14 @@ func (transport *ccsmpTransport) ModifySessionProperties(properties []string) er
 }
 
 func (transport *ccsmpTransport) Connect() error {
-	runtime.SetFinalizer(transport.context, nil)
-	runtime.SetFinalizer(transport.session, nil)
 	err := transport.session.SolClientSessionConnect()
 	if err != nil {
 		return ToNativeError(err, "an error occurred while connecting: ")
 	}
+	// Only hand lifecycle ownership over to Disconnect/Close once the session is
+	// connected. On failure the finalizers remain so GC can clean up the resources.
+	runtime.SetFinalizer(transport.context, nil)
+	runtime.SetFinalizer(transport.session, nil)
 	// start components
 	transport.events.start()
 	transport.publisher.start()
@@ -149,6 +151,10 @@ func (transport *ccsmpTransport) Close() error {
 	transport.endpointProvisioner.terminate()
 	// then clean up the session and context with calls to destroy.
 	// this will invalidate metrics, but we can copy them out into golang memory if needed in the future.
+	// Clear finalizers first so a failed Connect, which leaves them in place for GC,
+	// cannot destroy the session or context a second time.
+	runtime.SetFinalizer(transport.session, nil)
+	runtime.SetFinalizer(transport.context, nil)
 	destroySession(transport.session)
 	destroyContext(transport.context)
 	return nil

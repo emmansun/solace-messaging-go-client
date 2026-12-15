@@ -22,6 +22,8 @@ import (
 	"testing"
 	"time"
 	"unsafe"
+
+	"solace.dev/go/messaging/internal/ccsmp"
 )
 
 var correlation = 1
@@ -92,6 +94,30 @@ func TestSolClientTransportMultipleEventRegistration(t *testing.T) {
 		} else if !handlers[i].params.equals(testParams) {
 			t.Errorf("event handler called with wrong params! expected [%v], got [%s]", testParams, handlers[i].params)
 		}
+	}
+}
+
+func TestSolClientTransportConnectFailureCleanup(t *testing.T) {
+	properties := []string{
+		ccsmp.SolClientSessionPropHost, "tcp://127.0.0.1:1",
+		ccsmp.SolClientSessionPropConnectBlocking, "1",
+		ccsmp.SolClientSessionPropConnectTimeoutMs, "100",
+		ccsmp.SolClientSessionPropConnectRetries, "0",
+		ccsmp.SolClientSessionPropReconnectRetries, "0",
+	}
+	transport, err := NewTransport("tcp://127.0.0.1:1", properties)
+	if err != nil {
+		t.Fatalf("failed to create transport: %s", err)
+	}
+	if connectErr := transport.Connect(); connectErr == nil {
+		t.Fatal("expected Connect to fail for an unreachable host")
+	}
+	// The messaging service keeps the transport alive after a failed Connect so
+	// Disconnect can still drive cleanup; Close must safely destroy session and
+	// context and clear the finalizers that remained set on failure.
+	_ = transport.Disconnect()
+	if err := transport.Close(); err != nil {
+		t.Errorf("expected Close after failed Connect to succeed, got %s", err)
 	}
 }
 
