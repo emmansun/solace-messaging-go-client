@@ -1939,6 +1939,9 @@ func TestRequestReplyAwaitWritableFailureLeavesSignalToDrainQueue(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := message.SetCorrelationID(msg, "TEST1"); err != nil {
+		t.Fatal(err)
+	}
 	publisher.buffer <- &publishable{message: msg, destination: topic}
 
 	publisher.sendTask(msg, topic, "TEST1")(make(chan struct{}))

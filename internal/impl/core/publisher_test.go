@@ -88,7 +88,8 @@ func TestSolClientPublisherOnReplyMessageMissingEntryReleasesReadLock(t *testing
 	delete(publisher.publisherRxReplyMap, dispatchPtr)
 	publisher.rxLock.Unlock()
 
-	if publisher.onReplyMessage(nil, unsafe.Pointer(publisher), "corr") {
+	var reply Repliable
+	if publisher.onReplyMessage(reply, unsafe.Pointer(publisher), "corr") {
 		t.Error("expected late reply callback for a removed entry to return false")
 	}
 
@@ -123,9 +124,10 @@ func TestSolClientPublisherOnReplyMessageReleasesReadLockBeforeHandler(t *testin
 	}
 	publisher.rxLock.Unlock()
 
+	var reply Repliable
 	result := make(chan bool, 1)
 	go func() {
-		result <- publisher.onReplyMessage(nil, unsafe.Pointer(publisher), "corr")
+		result <- publisher.onReplyMessage(reply, unsafe.Pointer(publisher), "corr")
 	}()
 	select {
 	case ok := <-result:
@@ -147,13 +149,14 @@ func TestSolClientPublisherOnReplyMessageConcurrentRemoval(t *testing.T) {
 	dispatchPtr := uintptr(unsafe.Pointer(publisher))
 	const goroutines = 8
 	const iterations = 1000
+	var reply Repliable
 	var wg sync.WaitGroup
 	for i := 0; i < goroutines; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for j := 0; j < iterations; j++ {
-				if publisher.onReplyMessage(nil, unsafe.Pointer(publisher), "late") {
+				if publisher.onReplyMessage(reply, unsafe.Pointer(publisher), "late") {
 					t.Error("expected late reply callback for a removed entry to return false")
 					return
 				}
