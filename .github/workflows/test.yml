@@ -11,11 +11,12 @@ jobs:
     runs-on: ubuntu-24.04
     #Steps for the compatibility test
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup Go Environment
-        uses: actions/setup-go@7b8cf10d4e4a01d4992d18a89f4d7dc5a3e6d6f4 # v4
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.17.0'
+          cache: false
       - name: Check Go Version
         run: go version
       - name: Compiles
@@ -25,33 +26,35 @@ jobs:
         run: go test -coverprofile ./unitcoverage.out ./...
       - name: Uploads artifacts
         if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: |
-            ./unitcoverage.out
+          path: ./unitcoverage.out
           overwrite: true
+          name: compat-unit-coverage
 
-  # this job runs linux based tests
-  Linux:
+  # this job runs static analysis and unit tests on linux
+  Unit:
     # The type of runner that the job will run on
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
 
     # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
       # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup Go environment
-        uses: actions/setup-go@37335c7bb261b353407cff977110895fa0b4f7d8 # v2.1.3
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.22'
           check-latest: true
+          cache: false
       - name: Check Go Version
         run: go version
       - name: run go tool staticcheck
         # use pinned version of staticcheck this need to match with the go version for compatibility
         # Compatibility with go version is listed in the release description of https://github.com/dominikh/go-tools/releases
         # need at least version v0.4.4 for go version 1.21
-        run: | 
+        run: |
           go install honnef.co/go/tools/cmd/staticcheck@v0.4.6
           staticcheck -checks=all ./...
       - name: Compiles
@@ -93,33 +96,100 @@ jobs:
       - name: Check for race conditions
         if: ${{ success() }}
         run: go test -race ./...
-      
+
       - name: Runs unit tests
         if: ${{ success() }}
         run: go test -coverprofile ./unitcoverage.out ./...
 
+      - name: Uploads unit test coverage
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ./unitcoverage.out
+          overwrite: true
+          name: unit-coverage
+
+  # this job generates the SEMPv2 client once and shares it with the integration test shards
+  SempClient:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup Go environment
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.22'
+          check-latest: true
+          cache: false
+
       - name: Generates the SEMPv2 client
-        if: ${{ success() }}
         run: |
           go generate .
         working-directory: ./test/sempclient
 
-      - name: Runs the integration tests
-        if: ${{ success() }}
-        run: |
-          mkdir reports
-          go install github.com/onsi/ginkgo/v2/ginkgo@v2.23.4
-          ginkgo --junit-report=./reports/report.xml -output-dir ./reports/ -coverprofile coverage.out -coverpkg solace.dev/go/messaging/internal/...,solace.dev/go/messaging/pkg/... -tags enable_debug_logging --label-filter='!flaky-test'
-        working-directory: ./test
-
-      - name: Uploads artifacts
-        if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - name: Uploads the generated SEMPv2 client
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: |
-            ./unitcoverage.out
+            ./test/sempclient/action
+            ./test/sempclient/config
+            ./test/sempclient/monitor
+          overwrite: true
+          name: sempclient
+
+  # this job runs the docker based integration tests split into shards by test file
+  # each shard runs on its own runner so the broker containers do not collide
+  Integration:
+    needs: SempClient
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: message
+            focus_file: 'message_test\.go$'
+          - shard: messaging-service
+            focus_file: 'messaging_service_test\.go$'
+          - shard: persistent-receiver
+            focus_file: '(persistent_receiver|sdt|partitioned_queue)_test\.go$'
+          - shard: direct-receiver
+            focus_file: '(direct_receiver|request_reply_message_receiver)_test\.go$'
+          - shard: publishers-and-config
+            focus_file: '(persistent_publisher|direct_publisher|request_reply_message_publisher|config|endpoint_provisioner|cache|metrics|missing_resource|rgmid|kerberos|oauth)_test\.go$'
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup Go environment
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.22'
+          check-latest: true
+          cache-dependency-path: test/go.sum
+      - name: Check Go Version
+        run: go version
+
+      - name: Downloads the generated SEMPv2 client
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sempclient
+          path: ./test/sempclient
+
+      - name: Runs the integration tests (${{ matrix.shard }})
+        run: |
+          mkdir -p reports
+          go install github.com/onsi/ginkgo/v2/ginkgo@v2.23.4
+          ginkgo --junit-report=./reports/report.xml -output-dir ./reports/ --focus-file='${{ matrix.focus_file }}' -coverprofile coverage.out -coverpkg solace.dev/go/messaging/internal/...,solace.dev/go/messaging/pkg/... -tags enable_debug_logging --label-filter='!flaky-test'
+        working-directory: ./test
+
+      - name: Uploads integration test artifacts
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: |
             ./test/reports/report.xml
             ./test/reports/coverage.out
             ./test/diagnostics.tgz
           overwrite: true
-
+          name: integration-reports-${{ matrix.shard }}
