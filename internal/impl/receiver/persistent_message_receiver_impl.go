@@ -110,10 +110,10 @@ func (receiver *persistentMessageReceiverImpl) construct(props *persistentMessag
 	}
 
 	const maxWindowSize = 255
-	// keep some extra space in the buffer so that we can handle spikes and slowdowns
-	bufferSize := 2*maxWindowSize + 2*receiver.highwater
 	receiver.highwater = props.bufferHighwater
 	receiver.lowwater = props.bufferLowwater
+	// keep some extra space in the buffer so that we can handle spikes and slowdowns
+	bufferSize := 2*maxWindowSize + 2*receiver.highwater
 	receiver.buffer = make(chan ccsmp.SolClientMessagePt, bufferSize)
 	receiver.bufferClosed = 0
 

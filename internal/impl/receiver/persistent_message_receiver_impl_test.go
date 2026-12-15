@@ -56,6 +56,29 @@ func TestPersistentBuilderWithSubscriptions(t *testing.T) {
 	}
 }
 
+func TestPersistentReceiverBufferCapacityUsesHighwater(t *testing.T) {
+	const maxWindowSize = 255
+	highwater := 100
+	receiver := &persistentMessageReceiverImpl{}
+	receiver.construct(
+		&persistentMessageReceiverProps{
+			flowProperties:       []string{},
+			internalReceiver:     &mockInternalReceiver{},
+			startupSubscriptions: []resource.Subscription{},
+			bufferHighwater:      highwater,
+			bufferLowwater:       40,
+			endpoint:             resource.QueueDurableExclusive("hello"),
+		},
+	)
+	if receiver.highwater != highwater {
+		t.Fatalf("expected highwater to be %d, got %d", highwater, receiver.highwater)
+	}
+	expectedCapacity := 2*maxWindowSize + 2*highwater
+	if cap(receiver.buffer) != expectedCapacity {
+		t.Fatalf("expected buffer capacity to be %d, got %d", expectedCapacity, cap(receiver.buffer))
+	}
+}
+
 func TestPersistentBuilderSetReplay(t *testing.T) {
 	builder := &persistentMessageReceiverBuilderImpl{
 		internalReceiver: nil,
