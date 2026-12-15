@@ -172,7 +172,7 @@ var _ = Describe("EndpointProvisioner", func() {
 
 			It("fails to deprovision with "+testCase, func() {
 				disconnectFunction(messagingService)
-				Eventually(messagingService.IsConnected(), 30*time.Second).Should(BeFalse())
+				Eventually(messagingService.IsConnected, 30*time.Second).Should(BeFalse())
 
 				err := provisioner.Deprovision(provisionQueueName, true)
 				Expect(err).To(HaveOccurred())

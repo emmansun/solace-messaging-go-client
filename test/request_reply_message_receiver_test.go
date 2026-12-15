@@ -190,7 +190,7 @@ var _ = Describe("RequestReplyReceiver", func() {
 
 				disconnectFunction(messagingService)
 
-				Eventually(receiver.IsTerminated(), 10*time.Second).Should(BeTrue())
+				Eventually(receiver.IsTerminated, 10*time.Second).Should(BeTrue())
 				Expect(receiver.IsRunning()).To(BeFalse()) // should not be in running state now
 
 				// unblock the receiver callback after we are marked as terminated
@@ -230,7 +230,7 @@ var _ = Describe("RequestReplyReceiver", func() {
 					}
 				}
 
-				Eventually(receiver.IsTerminated(), 10*time.Second).Should(BeTrue())
+				Eventually(receiver.IsTerminated, 10*time.Second).Should(BeTrue())
 				Expect(receiver.IsRunning()).To(BeFalse()) // should not be in running state now
 				Eventually(terminationChannel).Should(Receive())
 

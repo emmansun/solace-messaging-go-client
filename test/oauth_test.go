@@ -335,7 +335,7 @@ var _ = Describe("OAuth Strategy", Label("OAuth"), func() {
 
 					helpers.ForceDisconnectViaSEMPv2(messagingService)
 					Consistently(reconnectChan).ShouldNot(Receive())
-					Eventually(messagingService.IsConnected()).Should(BeFalse())
+					Eventually(messagingService.IsConnected).Should(BeFalse())
 
 					// The service should fail to reconnect above, so if the service is connected at this point,
 					// then there was an error that was not detected, so we will fail the test here, after
@@ -378,7 +378,7 @@ var _ = Describe("OAuth Strategy", Label("OAuth"), func() {
 
 					helpers.ForceDisconnectViaSEMPv2(messagingService)
 					Consistently(reconnectChan).ShouldNot(Receive())
-					Eventually(messagingService.IsConnected()).Should(BeFalse())
+					Eventually(messagingService.IsConnected).Should(BeFalse())
 
 					// The service should fail to reconnect above, so if the service is connected at this point,
 					// then there was an error that was not detected, so we will fail the test here, after
@@ -421,7 +421,7 @@ var _ = Describe("OAuth Strategy", Label("OAuth"), func() {
 
 					helpers.ForceDisconnectViaSEMPv2(messagingService)
 					Consistently(reconnectChan).ShouldNot(Receive())
-					Eventually(messagingService.IsConnected()).Should(BeFalse())
+					Eventually(messagingService.IsConnected).Should(BeFalse())
 
 					// The service should fail to reconnect above, so if the service is connected at this point,
 					// then there was an error that was not detected, so we will fail the test here, after

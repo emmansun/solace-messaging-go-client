@@ -3022,7 +3022,7 @@ var _ = Describe("Cache Strategy", func() {
 						messageReceiver solace.DirectMessageReceiver) {
 						Expect(messagingService.Disconnect()).To(BeNil())
 						Expect(messagingService.IsConnected()).To(BeFalse())
-						Eventually(messageReceiver.IsTerminated(), "5s").Should(BeTrue())
+						Eventually(messageReceiver.IsTerminated, "5s").Should(BeTrue())
 					},
 					configuration: func() config.ServicePropertyMap {
 						return helpers.DefaultCacheConfiguration()
@@ -3038,7 +3038,7 @@ var _ = Describe("Cache Strategy", func() {
 						Eventually(messagingService.DisconnectAsync(), "5s").Should(Receive(&err))
 						Expect(err).To(BeNil())
 						Expect(messagingService.IsConnected()).To(BeFalse())
-						Eventually(messageReceiver.IsTerminated(), "5s").Should(BeTrue())
+						Eventually(messageReceiver.IsTerminated, "5s").Should(BeTrue())
 					},
 					configuration: func() config.ServicePropertyMap {
 						return helpers.DefaultCacheConfiguration()
@@ -3058,7 +3058,7 @@ var _ = Describe("Cache Strategy", func() {
 						Eventually(errorChan, "5s").Should(Receive(&err_holder))
 						Expect(err_holder).To(BeNil())
 						Expect(messagingService.IsConnected()).To(BeFalse())
-						Eventually(messageReceiver.IsTerminated(), "5s").Should(BeTrue())
+						Eventually(messageReceiver.IsTerminated, "5s").Should(BeTrue())
 					},
 					configuration: func() config.ServicePropertyMap {
 						return helpers.DefaultCacheConfiguration()
@@ -3085,7 +3085,7 @@ var _ = Describe("Cache Strategy", func() {
 						helpers.ValidateNativeError(event_holder.GetCause(), subcode.CommunicationError)
 
 						Expect(messagingService.IsConnected()).To(BeFalse())
-						Eventually(messageReceiver.IsTerminated(), "5s").Should(BeTrue())
+						Eventually(messageReceiver.IsTerminated, "5s").Should(BeTrue())
 					},
 					configuration: func() config.ServicePropertyMap {
 						return helpers.DefaultCacheConfiguration()
@@ -3109,7 +3109,7 @@ var _ = Describe("Cache Strategy", func() {
 						helpers.ValidateNativeError(event_holder.GetCause(), subcode.CommunicationError)
 
 						Expect(messagingService.IsConnected()).To(BeFalse())
-						Eventually(messageReceiver.IsTerminated(), "5s").Should(BeTrue())
+						Eventually(messageReceiver.IsTerminated, "5s").Should(BeTrue())
 					},
 					configuration: func() config.ServicePropertyMap {
 						helpers.CheckToxiProxy()
@@ -3415,7 +3415,7 @@ var _ = Describe("Cache Strategy", func() {
 							Expect(messagingService.IsConnected()).To(BeTrue())
 							Expect(messageReceiver.IsRunning()).To(BeTrue())
 							terminationFunction(messagingService, messageReceiver)
-							Eventually(messageReceiver.IsTerminated(), "5s").Should(BeTrue())
+							Eventually(messageReceiver.IsTerminated, "5s").Should(BeTrue())
 						}
 					})
 					AfterEach(func() {
@@ -3590,7 +3590,7 @@ var _ = Describe("Cache Strategy", func() {
 							Expect(messagingService.IsConnected()).To(BeTrue())
 							Expect(messageReceiver.IsRunning()).To(BeTrue())
 							terminationFunction(messagingService, messageReceiver)
-							Eventually(messageReceiver.IsTerminated(), "5s").Should(BeTrue())
+							Eventually(messageReceiver.IsTerminated, "5s").Should(BeTrue())
 						}
 					})
 					AfterEach(func() {
