@@ -310,9 +310,14 @@ func (receiver *directMessageReceiverImpl) Terminate(gracePeriod time.Duration) 
 	}
 
 	// Wait for the message receiver goroutine to shutdown. It may not shut down if the message handler is blocking indefinitely
-	timer := time.NewTimer(gracePeriod)
+	var timer *time.Timer
+	var timeout <-chan time.Time
+	if gracePeriod >= 0 {
+		timer = time.NewTimer(gracePeriod)
+		timeout = timer.C
+	}
 	select {
-	case <-timer.C:
+	case <-timeout:
 		// timed out waiting for messages to be delivered
 		close(receiver.terminationNotification)
 		// join receiver thread
@@ -329,7 +334,9 @@ func (receiver *directMessageReceiverImpl) Terminate(gracePeriod time.Duration) 
 		}
 	case <-receiver.bufferEmptyOnTerminate:
 		// successfully drained buffer
-		timer.Stop()
+		if timer != nil {
+			timer.Stop()
+		}
 		// join receiver thread. we want to make sure that if we enter with 0 messages in the buffer but one message
 		// is still being processed by the async callback, we will not terminate until that message callback is complete
 		<-receiver.terminationComplete

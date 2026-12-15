@@ -753,6 +753,64 @@ func TestPersistentReceiverTerminateWithSlowConsumer(t *testing.T) {
 	}
 }
 
+func TestPersistentReceiverTerminateWithNegativeGracePeriodWaitsForConsumer(t *testing.T) {
+	internalReceiver := &mockInternalReceiver{}
+	receiver := &persistentMessageReceiverImpl{}
+	receiver.construct(
+		&persistentMessageReceiverProps{
+			flowProperties:       []string{},
+			internalReceiver:     internalReceiver,
+			startupSubscriptions: []resource.Subscription{},
+			bufferHighwater:      50,
+			bufferLowwater:       40,
+			endpoint:             resource.QueueDurableExclusive("hello"),
+		},
+	)
+	blocker := make(chan struct{})
+	callbackEntered := make(chan struct{}, 1)
+	delivered := make(chan struct{}, 3)
+	receiver.ReceiveAsync(func(inboundMessage message.InboundMessage) {
+		if len(delivered) == 0 {
+			callbackEntered <- struct{}{}
+			<-blocker
+		}
+		delivered <- struct{}{}
+	})
+	receiver.Start()
+	const totalMessages = 3
+	for i := 0; i < totalMessages; i++ {
+		msgP, err := ccsmp.SolClientMessageAlloc()
+		if err != nil {
+			t.Fatal(err)
+		}
+		receiver.messageCallback(msgP)
+	}
+	select {
+	case <-callbackEntered:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for receiver callback")
+	}
+	terminateChan := receiver.TerminateAsync(-1)
+	select {
+	case err := <-terminateChan:
+		t.Fatalf("expected termination to wait indefinitely for the consumer with negative gracePeriod, got %v", err)
+	case <-time.After(100 * time.Millisecond):
+		// success
+	}
+	close(blocker)
+	select {
+	case err := <-terminateChan:
+		if err != nil {
+			t.Errorf("expected error to be nil with negative gracePeriod, got %s", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for termination to complete")
+	}
+	if got := len(delivered); got != totalMessages {
+		t.Errorf("expected all %d messages delivered before termination, got %d", totalMessages, got)
+	}
+}
+
 func TestPersistentReceiverPauseMessageReception(t *testing.T) {
 	internalReceiver := &mockInternalReceiver{}
 	persistentReceiver := &mockPersistentReceiver{}
