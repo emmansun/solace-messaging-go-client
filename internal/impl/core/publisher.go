@@ -237,6 +237,7 @@ func (publisher *ccsmpBackedPublisher) RemoveRequestorReplyHandler(replyToTopic 
 
 func (publisher *ccsmpBackedPublisher) onReplyMessage(msgP Repliable, userP unsafe.Pointer, correlationID string) bool {
 	publisher.rxLock.RLock()
+	defer publisher.rxLock.RUnlock()
 
 	entry, ok := publisher.publisherRxReplyMap[uintptr(userP)]
 	if !ok {
@@ -246,7 +247,6 @@ func (publisher *ccsmpBackedPublisher) onReplyMessage(msgP Repliable, userP unsa
 		return false
 	}
 	callback := entry.handler
-	publisher.rxLock.RUnlock()
 	return callback(msgP, correlationID)
 }
 

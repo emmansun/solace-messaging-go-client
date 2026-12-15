@@ -17,8 +17,10 @@
 package core
 
 import (
+	"sync"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 func TestSolClientPublisherAwaitWritable(t *testing.T) {
@@ -65,6 +67,79 @@ func TestSolClientPublisherAwaitWritableWithChannelInterrupt(t *testing.T) {
 		}
 	case <-time.After(100 * time.Millisecond):
 		t.Error("expected to receive result from AwaitWritable, timed out after 100ms")
+	}
+}
+
+func TestSolClientPublisherOnReplyMessageMissingEntryReleasesReadLock(t *testing.T) {
+	publisher := newCcsmpPublisher(nil, nil, nil)
+	dispatchPtr := uintptr(0x1234)
+	publisher.rxLock.Lock()
+	publisher.publisherRxReplyMap[dispatchPtr] = &ccsmpReplyCorrelation{
+		handler: func(message Repliable, correlationId string) bool {
+			return true
+		},
+	}
+	publisher.rxLock.Unlock()
+
+	// Remove the entry to simulate a reply callback arriving after the handler was removed.
+	publisher.rxLock.Lock()
+	delete(publisher.publisherRxReplyMap, dispatchPtr)
+	publisher.rxLock.Unlock()
+
+	if publisher.onReplyMessage(nil, unsafe.Pointer(dispatchPtr), "corr") {
+		t.Error("expected late reply callback for a removed entry to return false")
+	}
+
+	// A leaked read lock would block a subsequent write lock.
+	acquired := make(chan struct{})
+	go func() {
+		publisher.rxLock.Lock()
+		publisher.rxLock.Unlock()
+		close(acquired)
+	}()
+	select {
+	case <-acquired:
+	case <-time.After(time.Second):
+		t.Fatal("read lock was leaked by onReplyMessage when the entry was missing")
+	}
+}
+
+func TestSolClientPublisherOnReplyMessageConcurrentRemoval(t *testing.T) {
+	publisher := newCcsmpPublisher(nil, nil, nil)
+	const goroutines = 8
+	const iterations = 1000
+	var wg sync.WaitGroup
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < iterations; j++ {
+				if publisher.onReplyMessage(nil, unsafe.Pointer(uintptr(0)), "late") {
+					t.Error("expected late reply callback for a removed entry to return false")
+					return
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for j := 0; j < iterations; j++ {
+			publisher.rxLock.Lock()
+			delete(publisher.publisherRxReplyMap, 0)
+			publisher.rxLock.Unlock()
+		}
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for concurrent onReplyMessage calls; possible read lock leak")
 	}
 }
 
