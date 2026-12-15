@@ -629,10 +629,14 @@ func TestRequestReplyMessagePublisherTerminateWithUnpublishedMessages(t *testing
 	}
 
 	publisher.Start()
+	unpublishedMessages := make([]*message.OutboundMessageImpl, 0, unpublishedCount)
 	for i := 0; i < unpublishedCount; i++ {
-		unpublished := &publishable{}
-		unpublished.message = &message.OutboundMessageImpl{}
-		publisher.buffer <- unpublished
+		unpublishedMsg, buildErr := message.NewOutboundMessage()
+		if buildErr != nil {
+			t.Fatal(buildErr)
+		}
+		unpublishedMessages = append(unpublishedMessages, unpublishedMsg)
+		publisher.buffer <- &publishable{message: unpublishedMsg}
 	}
 	err := publisher.Terminate(10 * time.Second)
 	expected := fmt.Sprintf(constants.IncompleteMessageDeliveryMessage, unpublishedCount)
@@ -641,6 +645,11 @@ func TestRequestReplyMessagePublisherTerminateWithUnpublishedMessages(t *testing
 	}
 	if !metricsIncremented {
 		t.Error("IncrementMetric not called")
+	}
+	for _, unpublishedMsg := range unpublishedMessages {
+		if !unpublishedMsg.IsDisposed() {
+			t.Error("expected undelivered request message to be disposed during termination")
+		}
 	}
 }
 
@@ -694,7 +703,11 @@ func TestRequestReplyMessagePublisherUnsolicitedTerminationWithUnpublishedMessag
 
 	for i := 0; i < unpublishedCount; i++ {
 		unpublished := &publishable{}
-		unpublished.message = &message.OutboundMessageImpl{}
+		unpublishedMsg, buildErr := message.NewOutboundMessage()
+		if buildErr != nil {
+			t.Fatal(buildErr)
+		}
+		unpublished.message = unpublishedMsg
 		publisher.buffer <- unpublished
 	}
 	errForEvent := fmt.Errorf("some error")
@@ -1688,6 +1701,107 @@ func TestRequestReplyMessagePublisherTaskFailureReplyOutcome(t *testing.T) {
 		t.Error(err)
 	}
 	publisher.Terminate(1 * time.Second)
+}
+
+func TestRequestReplyPublishMissingHandlerDisposesMessage(t *testing.T) {
+	publisher := &requestReplyMessagePublisherImpl{}
+	publisher.construct(&mockInternalPublisher{}, backpressureConfigurationWait, 1)
+	publisher.eventExecutor = &mockEventExecutor{}
+	publisher.taskBuffer = &mockTaskBuffer{}
+
+	msg, err := message.NewOutboundMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := publisher.publishAsync(msg, nil, resource.TopicOf("hello/world"), time.Second, nil); err == nil {
+		t.Error("expected error when reply message handler is nil")
+	}
+	if !msg.IsDisposed() {
+		t.Error("expected message to be disposed when reply message handler is missing")
+	}
+}
+
+func TestRequestReplyPublishRejectFullDisposesMessageAndCorrelation(t *testing.T) {
+	internalPublisher := &mockInternalPublisher{}
+	internalPublisher.requestor = func() core.Requestor {
+		mock := &mockRequestor{}
+		mock.addRequestorReplyHandler = func(handler core.RequestorReplyHandler) (string, func() (messageID uint64, correlationID string), core.ErrorInfo) {
+			count := uint64(0)
+			return "testReplyTopic", func() (uint64, string) {
+				count++
+				return count, fmt.Sprintf("TEST%d", count)
+			}, nil
+		}
+		return mock
+	}
+	publisher := &requestReplyMessagePublisherImpl{}
+	publisher.construct(internalPublisher, backpressureConfigurationReject, 1)
+	publisher.eventExecutor = &mockEventExecutor{}
+	publisher.taskBuffer = &mockTaskBuffer{}
+	if err := publisher.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	topic := resource.TopicOf("hello/world")
+	queuedMsg, err := message.NewOutboundMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	publisher.buffer <- &publishable{message: queuedMsg, destination: topic}
+
+	msg, err := message.NewOutboundMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := func(replyMsg apimessage.InboundMessage, context interface{}, err error) {}
+	_, err = publisher.publish(msg, handler, topic, time.Second, nil)
+	if err == nil {
+		t.Error("expected overflow error when buffer is full")
+	} else if _, ok := err.(*solace.PublisherOverflowError); !ok {
+		t.Errorf("expected PublisherOverflowError, got %s", err)
+	}
+	if !msg.IsDisposed() {
+		t.Error("expected message to be disposed when request publish is rejected")
+	}
+	publisher.rxLock.Lock()
+	_, present := publisher.requestCorrelationMap["TEST1"]
+	publisher.rxLock.Unlock()
+	if present {
+		t.Error("expected correlation entry to be removed when request publish is rejected")
+	}
+	select {
+	case pub := <-publisher.buffer:
+		if pub != nil && pub.message != nil {
+			pub.message.Dispose()
+		}
+	default:
+		t.Error("expected queued message to remain in buffer")
+	}
+}
+
+func TestRequestReplySendTaskFailureDisposesMessage(t *testing.T) {
+	internalPublisher := &mockInternalPublisher{}
+	publisher := &requestReplyMessagePublisherImpl{}
+	publisher.construct(internalPublisher, backpressureConfigurationWait, 1)
+	publisher.eventExecutor = &mockEventExecutor{}
+
+	topic := resource.TopicOf("hello/world")
+	msg, err := message.NewOutboundMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	publisher.buffer <- &publishable{message: msg, destination: topic}
+	internalPublisher.publish = func(message ccsmp.SolClientMessagePt) core.ErrorInfo {
+		return ccsmp.NewInternalSolClientErrorInfoWrapper(ccsmp.SolClientReturnCodeFail,
+			ccsmp.SolClientSubCode(1),
+			ccsmp.SolClientResponseCode(0),
+			"This error info is generated")
+	}
+
+	publisher.sendTask(msg, topic, "TEST1")(make(chan struct{}))
+	if !msg.IsDisposed() {
+		t.Error("expected message to be disposed when request send task fails")
+	}
 }
 
 func TestRequestReplyMessagePublisherReadinessListener(t *testing.T) {

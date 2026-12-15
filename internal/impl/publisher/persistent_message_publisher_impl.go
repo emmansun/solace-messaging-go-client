@@ -420,9 +420,15 @@ func (publisher *persistentMessagePublisherImpl) drainQueue(err error) uint64 {
 	undeliveredCount := uint64(0)
 	for undelivered := range publisher.buffer {
 		undeliveredCount++
-		if undelivered != nil && undelivered.corr != nil {
+		if undelivered == nil {
+			continue
+		}
+		if undelivered.corr != nil {
 			// the resolve function should dispose of the message OR pass it back to the application
 			undelivered.corr.resolve(false, err)
+		} else if undelivered.message != nil {
+			// Nothing took ownership of the message, so release it here.
+			undelivered.message.Dispose()
 		}
 	}
 	return undeliveredCount
@@ -519,6 +525,7 @@ func (publisher *persistentMessagePublisherImpl) PublishAwaitAcknowledgement(msg
 		return err
 	}
 	if err = message.SetAckImmediately(msgDup); err != nil {
+		msgDup.Dispose()
 		return err
 	}
 	acknowledgementChannel := make(chan error, 1)
@@ -610,22 +617,29 @@ func (publisher *persistentMessagePublisherImpl) publish(msg *message.OutboundMe
 
 	// check the state once more before moving into the publish paths, this closes the race condition windows a little more
 	if err = publisher.checkStartedStateForPublish(); err != nil {
+		msg.Dispose()
 		return err
 	}
 	if publisher.backpressureConfiguration == backpressureConfigurationDirect {
 		// publish persistently with CCSMP
-		if !publisher.addCorrelationContext(messageID, ctx) {
-			// we can only dispose if we have no correlation context
-			defer msg.Dispose()
-		}
+		correlated := publisher.addCorrelationContext(messageID, ctx)
 		errorInfo := publisher.internalPublisher.Publish(message.GetOutboundMessagePointer(msg))
 		if errorInfo != nil {
 			// if we encountered an error publishing, we should not attach the correlation
-			publisher.removeCorrelationContext(messageID)
+			if correlated {
+				publisher.removeCorrelationContext(messageID)
+			}
+			// Publishing failed synchronously, so no acknowledgement or receipt will be
+			// produced; release the duplicated message.
+			msg.Dispose()
 			if errorInfo.ReturnCode == ccsmp.SolClientReturnCodeWouldBlock {
 				return solace.NewError(&solace.PublisherOverflowError{}, constants.WouldBlock, nil)
 			}
 			return core.ToNativeError(errorInfo)
+		}
+		// On success the correlation context, if any, owns the message; otherwise release it.
+		if !correlated {
+			msg.Dispose()
 		}
 	} else {
 		// buffered backpressure scenarios
@@ -636,6 +650,8 @@ func (publisher *persistentMessagePublisherImpl) publish(msg *message.OutboundMe
 		channelWrite := false
 		defer func() {
 			if !channelWrite {
+				// The message never made it into the buffer, so the publisher still owns it.
+				msg.Dispose()
 				// we have not written to the channel yet, we may or may not have received panic, so check
 				if r := recover(); r != nil {
 					// if we have a panic, and that panic is send on closed channel, we can return an error by setting "ret", otherwise repanic
@@ -750,7 +766,9 @@ func (publisher *persistentMessagePublisherImpl) sendTask(msg *message.OutboundM
 					ctx.resolve(false, core.ToNativeError(errorInfo, "encountered error while publishing message: "))
 				} else if ctx == nil {
 					// if we got no error and there is no context associated with this message, dispose of the message
-					pub.message.Dispose()
+					if pub != nil && pub.message != nil {
+						pub.message.Dispose()
+					}
 				}
 				// check if we should signal that the buffer has space
 				// we only have to call the publisher notification of being ready when we
@@ -894,8 +912,12 @@ func (context *callbackCorrelationContext) resolve(persisted bool, err error) {
 	if callbackPtr != nil {
 		callback := *callbackPtr
 		receipt := context.createReceipt(persisted, err)
-		if !context.eventExecutor.Submit(func() { callback(receipt) }) && context.logger.IsInfoEnabled() {
-			context.logger.Info(fmt.Sprintf("Failed to submit callback for publish receipt %v. Is the publisher terminated?", receipt))
+		if !context.eventExecutor.Submit(func() { callback(receipt) }) {
+			if context.logger.IsInfoEnabled() {
+				context.logger.Info(fmt.Sprintf("Failed to submit callback for publish receipt %v. Is the publisher terminated?", receipt))
+			}
+			// The receipt never reached the listener, so release the duplicated message.
+			context.message.Dispose()
 		}
 	} else {
 		// if we don't have a callback, we should free the dup'd message

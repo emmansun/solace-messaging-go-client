@@ -404,12 +404,19 @@ func (publisher *requestReplyMessagePublisherImpl) drainQueue(shutdownTime time.
 	for undelivered := range publisher.buffer {
 		underliveredRef := undelivered
 		undeliveredCount++
-		// handle each unsent request
-		correlationID, ok := underliveredRef.message.GetCorrelationID()
-		if ok {
-			publisher.signalRequestCorrelationSent(correlationID, err)
-		} else {
-			publisher.logger.Info(fmt.Sprintf("Failed to unblock unsent publish %p without correlationID, is the publisher terminated?", underliveredRef.message))
+		if underliveredRef == nil {
+			continue
+		}
+		if underliveredRef.message != nil {
+			// handle each unsent request
+			correlationID, ok := underliveredRef.message.GetCorrelationID()
+			if ok {
+				publisher.signalRequestCorrelationSent(correlationID, err)
+			} else {
+				publisher.logger.Info(fmt.Sprintf("Failed to unblock unsent publish %p without correlationID, is the publisher terminated?", underliveredRef.message))
+			}
+			// The request was never handed to CCSMP, so the message is still owned by the publisher.
+			underliveredRef.message.Dispose()
 		}
 	}
 	return undeliveredCount
@@ -520,6 +527,7 @@ func (publisher *requestReplyMessagePublisherImpl) PublishAwaitResponse(msg apim
 
 func (publisher *requestReplyMessagePublisherImpl) publishAsync(msg *message.OutboundMessageImpl, replyMessageHandler solace.ReplyMessageHandler, dest *resource.Topic, replyTimeout time.Duration, userContext interface{}) (retOutcome ReplyOutcome, ret error) {
 	if replyMessageHandler == nil {
+		msg.Dispose()
 		err := solace.NewError(&solace.IllegalArgumentError{}, constants.MissingReplyMessageHandler, nil)
 		return nil, err
 	}
@@ -546,6 +554,7 @@ func (publisher *requestReplyMessagePublisherImpl) publish(msg *message.Outbound
 
 	// check the state once more before moving into the publish paths
 	if err := publisher.checkStartedStateForPublish(); err != nil {
+		msg.Dispose()
 		return nil, err
 	}
 
@@ -593,6 +602,8 @@ func (publisher *requestReplyMessagePublisherImpl) publish(msg *message.Outbound
 		channelWrite := false
 		defer func() {
 			if !channelWrite {
+				// The message never made it into the buffer, so the publisher still owns it.
+				msg.Dispose()
 				// we have not written to the channel yet, we may or may not have received panic, so check
 				if r := recover(); r != nil {
 					// if we have a panic, and that panic is send on closed channel, we can return an error by setting "ret", otherwise repanic
@@ -685,14 +696,13 @@ func (publisher *requestReplyMessagePublisherImpl) sendTask(msg *message.Outboun
 				// Only if we were the ones to drain the message from the buffer should we call the replyhandler from the correlation management if there is a callback
 				if errorInfo != nil /* && requestHandler != nil */ {
 					// Only if we were the ones to drain the message from the buffer should we call the the request handler
-					// if we call the replyhandler with an error, we should not dispose of the message
 					if !publisher.eventExecutor.Submit(func() { /* call request specific reply handler */ }) &&
 						publisher.logger.IsInfoEnabled() {
 						publisher.logger.Info(fmt.Sprintf("Failed to submit publish reply handler callback for correlation %v. Is the publisher terminated?", correlationID))
 					}
-				} else {
-					// clean up the message, we are finished with it in the direct messaging case
-					// slightly more efficient to dispose of the message than let GC clean it up
+				}
+				// The request message is no longer needed once the send task has run, regardless of outcome.
+				if pub != nil && pub.message != nil {
 					pub.message.Dispose()
 				}
 				// check if we should signal that the buffer has space

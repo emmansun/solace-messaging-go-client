@@ -1206,6 +1206,184 @@ func TestDirectMessagePublisherReadinessListener(t *testing.T) {
 	}
 }
 
+func TestDirectMessagePublisherPublishFailurePathsDisposeMessage(t *testing.T) {
+	t.Run("state check failure", func(t *testing.T) {
+		publisher := &directMessagePublisherImpl{}
+		publisher.construct(&mockInternalPublisher{}, backpressureConfigurationDirect, 0)
+		publisher.eventExecutor = &mockEventExecutor{}
+
+		msg, err := message.NewOutboundMessage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := publisher.publish(msg, resource.TopicOf("hello/world")); err == nil {
+			t.Error("expected error when publishing while not started")
+		}
+		if !msg.IsDisposed() {
+			t.Error("expected message to be disposed when publish state check fails")
+		}
+	})
+
+	t.Run("buffer reject full", func(t *testing.T) {
+		publisher := &directMessagePublisherImpl{}
+		publisher.construct(&mockInternalPublisher{}, backpressureConfigurationReject, 1)
+		publisher.eventExecutor = &mockEventExecutor{}
+		publisher.taskBuffer = &mockTaskBuffer{}
+		if err := publisher.Start(); err != nil {
+			t.Fatal(err)
+		}
+
+		topic := resource.TopicOf("hello/world")
+		queuedMsg, err := message.NewOutboundMessage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		publisher.buffer <- &publishable{message: queuedMsg, destination: topic}
+
+		msg, err := message.NewOutboundMessage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = publisher.publish(msg, topic)
+		if err == nil {
+			t.Error("expected overflow error")
+		} else if _, ok := err.(*solace.PublisherOverflowError); !ok {
+			t.Errorf("expected PublisherOverflowError, got %s", err)
+		}
+		if !msg.IsDisposed() {
+			t.Error("expected message to be disposed when publish is rejected")
+		}
+		select {
+		case pub := <-publisher.buffer:
+			if pub != nil && pub.message != nil {
+				pub.message.Dispose()
+			}
+		default:
+			t.Error("expected queued message to remain in buffer")
+		}
+	})
+
+	t.Run("buffer wait interrupted", func(t *testing.T) {
+		publisher := &directMessagePublisherImpl{}
+		publisher.construct(&mockInternalPublisher{}, backpressureConfigurationWait, 1)
+		publisher.eventExecutor = &mockEventExecutor{}
+		publisher.taskBuffer = &mockTaskBuffer{}
+		if err := publisher.Start(); err != nil {
+			t.Fatal(err)
+		}
+
+		topic := resource.TopicOf("hello/world")
+		queuedMsg, err := message.NewOutboundMessage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		publisher.buffer <- &publishable{message: queuedMsg, destination: topic}
+		close(publisher.terminateWaitInterrupt)
+
+		msg, err := message.NewOutboundMessage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = publisher.publish(msg, topic)
+		if err == nil {
+			t.Error("expected error when publish wait is interrupted")
+		} else if _, ok := err.(*solace.IllegalStateError); !ok {
+			t.Errorf("expected IllegalStateError, got %s", err)
+		}
+		if !msg.IsDisposed() {
+			t.Error("expected message to be disposed when publish wait is interrupted")
+		}
+		select {
+		case pub := <-publisher.buffer:
+			if pub != nil && pub.message != nil {
+				pub.message.Dispose()
+			}
+		default:
+			t.Error("expected queued message to remain in buffer")
+		}
+	})
+}
+
+func TestDirectMessagePublisherDrainQueueDisposesUndeliveredMessages(t *testing.T) {
+	t.Run("no listener", func(t *testing.T) {
+		publisher := &directMessagePublisherImpl{}
+		publisher.construct(&mockInternalPublisher{}, backpressureConfigurationWait, 1)
+		publisher.eventExecutor = &mockEventExecutor{}
+
+		msg, err := message.NewOutboundMessage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		publisher.buffer <- &publishable{message: msg, destination: resource.TopicOf("hello/world")}
+
+		if count := publisher.drainQueue(time.Now(), nil, nil); count != 1 {
+			t.Errorf("expected 1 undelivered message, got %d", count)
+		}
+		if !msg.IsDisposed() {
+			t.Error("expected undelivered message to be disposed when there is no failure listener")
+		}
+	})
+
+	t.Run("listener submit failure", func(t *testing.T) {
+		publisher := &directMessagePublisherImpl{}
+		publisher.construct(&mockInternalPublisher{}, backpressureConfigurationWait, 1)
+		publisher.eventExecutor = &mockEventExecutor{submit: func(task executor.Task) bool { return false }}
+
+		msg, err := message.NewOutboundMessage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		publisher.buffer <- &publishable{message: msg, destination: resource.TopicOf("hello/world")}
+
+		listenerCalled := false
+		var listener solace.PublishFailureListener = func(event solace.FailedPublishEvent) {
+			listenerCalled = true
+		}
+		if count := publisher.drainQueue(time.Now(), fmt.Errorf("terminated"), listener); count != 1 {
+			t.Errorf("expected 1 undelivered message, got %d", count)
+		}
+		if listenerCalled {
+			t.Error("expected failure listener not to be called when submission fails")
+		}
+		if !msg.IsDisposed() {
+			t.Error("expected undelivered message to be disposed when failure event cannot be submitted")
+		}
+	})
+}
+
+func TestDirectMessagePublisherSendTaskDisposesMessageWhenFailureEventSubmitFails(t *testing.T) {
+	internalPublisher := &mockInternalPublisher{}
+	publisher := &directMessagePublisherImpl{}
+	publisher.construct(internalPublisher, backpressureConfigurationWait, 1)
+	publisher.eventExecutor = &mockEventExecutor{submit: func(task executor.Task) bool { return false }}
+
+	topic := resource.TopicOf("hello/world")
+	msg, err := message.NewOutboundMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	publisher.buffer <- &publishable{message: msg, destination: topic}
+
+	internalPublisher.publish = func(message ccsmp.SolClientMessagePt) core.ErrorInfo {
+		return ccsmp.NewInternalSolClientErrorInfoWrapper(ccsmp.SolClientReturnCodeFail,
+			ccsmp.SolClientSubCode(1),
+			ccsmp.SolClientResponseCode(0),
+			"This error info is generated")
+	}
+	listenerCalled := false
+	publisher.SetPublishFailureListener(func(event solace.FailedPublishEvent) {
+		listenerCalled = true
+	})
+
+	publisher.sendTask(msg, topic)(make(chan struct{}))
+	if listenerCalled {
+		t.Error("expected failure listener not to be called when submission fails")
+	}
+	if !msg.IsDisposed() {
+		t.Error("expected message to be disposed when failure event cannot be submitted")
+	}
+}
+
 type mockTaskBuffer struct {
 	run          func()
 	submit       func(task buffer.PublisherTask) bool

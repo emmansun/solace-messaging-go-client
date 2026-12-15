@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"testing"
 	"time"
+	"unsafe"
 
 	"solace.dev/go/messaging/internal/ccsmp"
 
@@ -1589,6 +1590,144 @@ func TestPersistentMessagePublisherAwaitAckWithFailure(t *testing.T) {
 		// success
 	case <-time.After(10 * time.Millisecond):
 		t.Error("expected publish to resolve when acknowledgement is processed")
+	}
+}
+
+type recordingCorrelationContext struct {
+	resolved bool
+}
+
+func (ctx *recordingCorrelationContext) resolve(persisted bool, err error) {
+	ctx.resolved = true
+}
+
+func TestPersistentMessagePublisherDirectPublishFailureRemovesCorrelationAndDisposesMessage(t *testing.T) {
+	internalPublisher := &mockInternalPublisher{}
+	publisher := &persistentMessagePublisherImpl{}
+	publisher.construct(internalPublisher, backpressureConfigurationDirect, 0)
+	publisher.eventExecutor = &mockEventExecutor{}
+	if err := publisher.Start(); err != nil {
+		t.Fatal(err)
+	}
+	publisher.generateCorrelationTag = func() (uint64, []byte) {
+		return 42, []byte("tag")
+	}
+	internalPublisher.publish = func(message ccsmp.SolClientMessagePt) core.ErrorInfo {
+		return ccsmp.NewInternalSolClientErrorInfoWrapper(ccsmp.SolClientReturnCodeFail,
+			ccsmp.SolClientSubCode(1),
+			ccsmp.SolClientResponseCode(0),
+			"This error info is generated")
+	}
+
+	ctx := &recordingCorrelationContext{}
+	msg, err := message.NewOutboundMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = publisher.publish(msg, resource.TopicOf("hello/world"), ctx, nil)
+	if err == nil {
+		t.Error("expected error when direct persistent publish fails")
+	}
+	if !msg.IsDisposed() {
+		t.Error("expected message to be disposed when direct persistent publish fails")
+	}
+	if ctx.resolved {
+		t.Error("expected no asynchronous receipt for a synchronous publish failure")
+	}
+	publisher.correlationLock.Lock()
+	_, present := publisher.correlationMap[42]
+	publisher.correlationLock.Unlock()
+	if present {
+		t.Error("expected correlation entry to be removed when direct persistent publish fails")
+	}
+}
+
+func TestPersistentMessagePublisherBufferedPublishRejectDisposesMessage(t *testing.T) {
+	internalPublisher := &mockInternalPublisher{}
+	publisher := &persistentMessagePublisherImpl{}
+	publisher.construct(internalPublisher, backpressureConfigurationReject, 1)
+	publisher.eventExecutor = &mockEventExecutor{}
+	publisher.taskBuffer = &mockTaskBuffer{}
+	if err := publisher.Start(); err != nil {
+		t.Fatal(err)
+	}
+	publisher.generateCorrelationTag = func() (uint64, []byte) {
+		return 42, []byte("tag")
+	}
+
+	topic := resource.TopicOf("hello/world")
+	publisher.buffer <- &persistentPublishable{destination: topic}
+
+	ctx := &recordingCorrelationContext{}
+	msg, err := message.NewOutboundMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = publisher.publish(msg, topic, ctx, nil)
+	if err == nil {
+		t.Error("expected overflow error when buffer is full")
+	} else if _, ok := err.(*solace.PublisherOverflowError); !ok {
+		t.Errorf("expected PublisherOverflowError, got %s", err)
+	}
+	if !msg.IsDisposed() {
+		t.Error("expected message to be disposed when persistent publish is rejected")
+	}
+	if ctx.resolved {
+		t.Error("expected no receipt when persistent publish is rejected synchronously")
+	}
+	publisher.correlationLock.Lock()
+	correlationCount := len(publisher.correlationMap)
+	publisher.correlationLock.Unlock()
+	if correlationCount != 0 {
+		t.Errorf("expected no correlation entries, got %d", correlationCount)
+	}
+	select {
+	case <-publisher.buffer:
+	default:
+		t.Error("expected queued message to remain in buffer")
+	}
+}
+
+func TestPersistentMessagePublisherDrainQueueDisposesUndeliveredMessageWithoutCorrelation(t *testing.T) {
+	publisher := &persistentMessagePublisherImpl{}
+	publisher.construct(&mockInternalPublisher{}, backpressureConfigurationWait, 1)
+	publisher.eventExecutor = &mockEventExecutor{}
+
+	msg, err := message.NewOutboundMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	publisher.buffer <- &persistentPublishable{message: msg, destination: resource.TopicOf("hello/world")}
+
+	if count := publisher.drainQueue(fmt.Errorf("terminated")); count != 1 {
+		t.Errorf("expected 1 undelivered message, got %d", count)
+	}
+	if !msg.IsDisposed() {
+		t.Error("expected undelivered message to be disposed when no correlation context exists")
+	}
+}
+
+func TestPersistentMessagePublisherReceiptCallbackSubmitFailureDisposesMessage(t *testing.T) {
+	publisher := &persistentMessagePublisherImpl{}
+	publisher.construct(&mockInternalPublisher{}, backpressureConfigurationWait, 1)
+	eventExecutor := &mockEventExecutor{submit: func(task executor.Task) bool { return false }}
+	publisher.eventExecutor = eventExecutor
+
+	msg, err := message.NewOutboundMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listener solace.MessagePublishReceiptListener = func(receipt solace.PublishReceipt) {}
+	listenerPtr := unsafe.Pointer(&listener)
+	ctx := &callbackCorrelationContext{
+		callbackPtr:   &listenerPtr,
+		message:       msg,
+		eventExecutor: eventExecutor,
+		logger:        publisher.logger,
+	}
+	ctx.resolve(true, nil)
+	if !msg.IsDisposed() {
+		t.Error("expected message to be disposed when publish receipt callback cannot be submitted")
 	}
 }
 

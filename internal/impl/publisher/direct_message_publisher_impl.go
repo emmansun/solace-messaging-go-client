@@ -329,6 +329,9 @@ func (publisher *directMessagePublisherImpl) drainQueue(shutdownTime time.Time, 
 	for undelivered := range publisher.buffer {
 		underliveredRef := undelivered
 		undeliveredCount++
+		if underliveredRef == nil {
+			continue
+		}
 		if listener != nil {
 			event := &failedPublishEvent{
 				dest:      underliveredRef.destination,
@@ -336,9 +339,17 @@ func (publisher *directMessagePublisherImpl) drainQueue(shutdownTime time.Time, 
 				timestamp: shutdownTime,
 				err:       err,
 			}
-			if !publisher.eventExecutor.Submit(func() { listener(event) }) && publisher.logger.IsInfoEnabled() {
-				publisher.logger.Info(fmt.Sprintf("Failed to submit failed publish event %v, is the publisher terminated?", event))
+			if !publisher.eventExecutor.Submit(func() { listener(event) }) {
+				if publisher.logger.IsInfoEnabled() {
+					publisher.logger.Info(fmt.Sprintf("Failed to submit failed publish event %v, is the publisher terminated?", event))
+				}
+				// The event never reached the listener, so the publisher still owns the message.
+				if underliveredRef.message != nil {
+					underliveredRef.message.Dispose()
+				}
 			}
+		} else if underliveredRef.message != nil {
+			underliveredRef.message.Dispose()
 		}
 	}
 	return undeliveredCount
@@ -432,6 +443,7 @@ func (publisher *directMessagePublisherImpl) publish(msg *message.OutboundMessag
 
 	// check the state once more before moving into the publish paths
 	if err := publisher.checkStartedStateForPublish(); err != nil {
+		msg.Dispose()
 		return err
 	}
 	if publisher.backpressureConfiguration == backpressureConfigurationDirect {
@@ -453,6 +465,8 @@ func (publisher *directMessagePublisherImpl) publish(msg *message.OutboundMessag
 		channelWrite := false
 		defer func() {
 			if !channelWrite {
+				// The message never made it into the buffer, so the publisher still owns it.
+				msg.Dispose()
 				// we have not written to the channel yet, we may or may not have received panic, so check
 				if r := recover(); r != nil {
 					// if we have a panic, and that panic is send on closed channel, we can return an error by setting "ret", otherwise repanic
@@ -541,10 +555,13 @@ func (publisher *directMessagePublisherImpl) sendTask(msg *message.OutboundMessa
 						timestamp: time.Now(),
 						err:       core.ToNativeError(errorInfo, "encountered error while publishing message: "),
 					}
-					// if we call the publish failure listener, we should not dispose of the message
-					if !publisher.eventExecutor.Submit(func() { publisher.publishFailureListener(event) }) &&
-						publisher.logger.IsInfoEnabled() {
-						publisher.logger.Info(fmt.Sprintf("Failed to submit publish failure event %v. Is the publisher terminated?", event))
+					// If the event executor accepts the event, ownership of the message is transferred
+					// to the publish failure listener; otherwise it stays with the publisher.
+					if !publisher.eventExecutor.Submit(func() { publisher.publishFailureListener(event) }) {
+						if publisher.logger.IsInfoEnabled() {
+							publisher.logger.Info(fmt.Sprintf("Failed to submit publish failure event %v. Is the publisher terminated?", event))
+						}
+						msg.Dispose()
 					}
 				} else {
 					// clean up the message, we are finished with it in the direct messaging case
